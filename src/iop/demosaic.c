@@ -61,6 +61,7 @@ typedef enum dt_iop_demosaic_method_t
   DT_IOP_DEMOSAIC_VNG4 = 2,  // $DESCRIPTION: "VNG4"
   DT_IOP_DEMOSAIC_RCD = 5,   // $DESCRIPTION: "RCD"
   DT_IOP_DEMOSAIC_LMMSE = 6, // $DESCRIPTION: "LMMSE"
+  DT_IOP_DEMOSAIC_MIMIZAN_BAYER = 8, // $DESCRIPTION: "Mimizan"
   DT_IOP_DEMOSAIC_RCD_DUAL = DT_DEMOSAIC_DUAL | DT_IOP_DEMOSAIC_RCD, // $DESCRIPTION: "RCD (dual)"
   DT_IOP_DEMOSAIC_AMAZE_DUAL = DT_DEMOSAIC_DUAL | DT_IOP_DEMOSAIC_AMAZE, // $DESCRIPTION: "AMaZE (dual)""
   DT_IOP_DEMOSAIC_PASSTHROUGH_MONOCHROME = 3, // $DESCRIPTION: "passthrough (monochrome)"
@@ -92,6 +93,8 @@ static const char *_method_str(const int method)
       return "RCD";
     case DT_IOP_DEMOSAIC_LMMSE:
       return "LMMSE";
+    case DT_IOP_DEMOSAIC_MIMIZAN_BAYER:
+      return "MIMIZAN_BAYER";
     case DT_IOP_DEMOSAIC_PASSTHROUGH_MONOCHROME:
       return "PASSTHROUGH_MONOCHROME";
     case DT_IOP_DEMOSAIC_PASSTHROUGH_COLOR:
@@ -284,6 +287,7 @@ typedef struct dt_iop_demosaic_global_data_t
   int capture_radius;
   float *gauss_coeffs;
   struct dt_mimizan_cl_global_t *mimizan;
+  struct dt_mimizan_bayer_cl_global_t *mimizan_bayer;
 } dt_iop_demosaic_global_data_t;
 
 typedef struct dt_iop_demosaic_data_t
@@ -345,6 +349,7 @@ void amaze_demosaic(const float *const in,
 #include "iop/demosaicing/rcd.c"
 #include "iop/demosaicing/lmmse.c"
 #include "iop/demosaicing/mimizan_xtrans.c"
+#include "iop/demosaicing/mimizan_bayer.c"
 #include "iop/demosaicing/capture.c"
 #include "iop/demosaicing/dual.c"
 #include "iop/demosaicing/amaze_cl.c"
@@ -699,6 +704,10 @@ static gboolean _tiling_requirements(dt_iop_module_t *self,
       // tiles, and its passes reach 25 pixels from a tile edge in refine mode
       perpix = gpu ? 8 : 2;
       border = gpu ? 26 : 10;
+      break;
+    case DT_IOP_DEMOSAIC_MIMIZAN_BAYER:
+      perpix = 12;
+      border = MIMIZAN_BORDER;
       break;
     case DT_IOP_DEMOSAIC_PPG:
       perpix = 4;
@@ -1114,6 +1123,8 @@ void process(dt_iop_module_t *self,
           rcd_demosaic(t_out, t_in, width, t_rows, filters, procmax);
         else if(method == DT_IOP_DEMOSAIC_LMMSE)
           lmmse_demosaic(t_out, t_in, width, t_rows, filters, d->lmmse_refine, procmax);
+        else if(method == DT_IOP_DEMOSAIC_MIMIZAN_BAYER)
+          mimizan_bayer_demosaic(t_out, t_in, width, t_rows, filters);
         else if(method != DT_IOP_DEMOSAIC_AMAZE)
           demosaic_ppg(t_out, t_in, width, t_rows, filters, d->median_thrs, 100000);
         else
@@ -1456,6 +1467,8 @@ int process_cl(dt_iop_module_t *self,
         err = process_amaze_cl(self, piece, t_in, t_high, iwidth, t_rows, filters);
       else if(method == DT_IOP_DEMOSAIC_LMMSE)
         err = process_lmmse_cl(self, piece, t_in, t_high, iwidth, t_rows, filters, d->lmmse_refine);
+      else if(method == DT_IOP_DEMOSAIC_MIMIZAN_BAYER)
+        err = process_mimizan_bayer_cl(devid, gd->mimizan_bayer, t_in, t_high, iwidth, t_rows, filters);
       else if(method == DT_IOP_DEMOSAIC_VNG4 || method == DT_IOP_DEMOSAIC_VNG)
         err = process_vng_cl(self, piece, t_in, t_high, dev_xtrans, xtrans, iwidth, t_rows, filters, 0, FALSE);
       else if(method == DT_IOP_DEMOSAIC_MARKESTEIJN || method == DT_IOP_DEMOSAIC_MARKESTEIJN_3)
@@ -1665,6 +1678,9 @@ void init_global(dt_iop_module_so_t *self)
   const int mimizan = 54; // from programs.conf
   gd->mimizan = _mx_init_cl_global(mimizan);
 
+  const int mimizan_bayer = 55; // from programs.conf
+  gd->mimizan_bayer = _mb_init_cl_global(mimizan_bayer);
+
   gd->kernel_demosaic_box3 = dt_opencl_create_kernel(rcd, "demosaic_box3");
   gd->kernel_write_blended_dual  = dt_opencl_create_kernel(rcd, "write_blended_dual");
 
@@ -1753,6 +1769,7 @@ void cleanup_global(dt_iop_module_so_t *self)
   dt_opencl_free_kernel(gd->kernel_lmmse_refine_rb_at_rb);
   dt_opencl_free_kernel(gd->kernel_lmmse_output);
   _mx_free_cl_global(gd->mimizan);
+  _mb_free_cl_global(gd->mimizan_bayer);
   dt_opencl_free_kernel(gd->kernel_demosaic_box3);
   dt_opencl_free_kernel(gd->kernel_write_blended_dual);
   dt_opencl_free_kernel(gd->gaussian_9x9_mul);
@@ -2181,7 +2198,7 @@ void gui_init(dt_iop_module_t *self)
   const int xtranspos = dt_bauhaus_combobox_get_from_value(g->demosaic_method_bayer, DT_DEMOSAIC_XTRANS);
 
   for(int i=0;i<9;i++) dt_bauhaus_combobox_remove_at(g->demosaic_method_bayer, xtranspos);
-  gtk_widget_set_tooltip_text(g->demosaic_method_bayer, _("Bayer sensor demosaicing method, PPG and RCD are fast, AMaZE and LMMSE are slow.\nLMMSE is suited best for high ISO images.\nVNG4 is good in rare cases avoiding maze patterns.\ndual demosaicers increase processing time by blending a VNG variant in a second pass."));
+  gtk_widget_set_tooltip_text(g->demosaic_method_bayer, _("Bayer sensor demosaicing method, PPG and RCD are fast, AMaZE and LMMSE are slow.\nLMMSE is suited best for high ISO images.\nMimizan separates luminance from color at full photosite resolution.\nVNG4 is good in rare cases avoiding maze patterns.\ndual demosaicers increase processing time by blending a VNG variant in a second pass."));
 
   g->demosaic_method_xtrans = dt_bauhaus_combobox_from_params(self, "demosaicing_method");
   for(int i=0;i<xtranspos;i++) dt_bauhaus_combobox_remove_at(g->demosaic_method_xtrans, 0);
@@ -2191,7 +2208,7 @@ void gui_init(dt_iop_module_t *self)
   g->demosaic_method_bayerfour = dt_bauhaus_combobox_from_params(self, "demosaicing_method");
   for(int i=0;i<9;i++) dt_bauhaus_combobox_remove_at(g->demosaic_method_bayerfour, xtranspos);
   for(int i=0;i<2;i++) dt_bauhaus_combobox_remove_at(g->demosaic_method_bayerfour, 0);
-  for(int i=0;i<4;i++) dt_bauhaus_combobox_remove_at(g->demosaic_method_bayerfour, 1);
+  for(int i=0;i<5;i++) dt_bauhaus_combobox_remove_at(g->demosaic_method_bayerfour, 1);
   gtk_widget_set_tooltip_text(g->demosaic_method_bayerfour, _("Bayer4 sensor demosaicing methods."));
 
   g->demosaic_method_mono = dt_bauhaus_combobox_from_params(self, "demosaicing_method");
